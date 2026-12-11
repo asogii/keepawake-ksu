@@ -15,15 +15,15 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup JDK
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - name: Compile WakeHold.java to wakehold.dex
         run: |
@@ -87,10 +87,10 @@ jobs:
           unzip -l "${ZIP_PATH}"
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.pkg.outputs.zip_name }}
           path: ${{ steps.pkg.outputs.zip_path }}
+          archive: false
           retention-days: 30
 
       - name: Publish GitHub Release & update.json
