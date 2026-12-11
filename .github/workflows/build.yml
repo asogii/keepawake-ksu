@@ -1,0 +1,95 @@
+name: Build KeepAwake KSU Module
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Compile WakeHold.java to wakehold.dex
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          D8="$(ls -1 "${SDK}"/build-tools/*/d8 | sort -V | tail -n 1)"
+          echo "Using d8: ${D8}"
+
+          mkdir -p build/classes build/pkg
+          javac --release 8 -d build/classes src/WakeHold.java
+          "${D8}" --release --min-api 26 --output build/pkg build/classes/*.class
+          mv build/pkg/classes.dex build/pkg/wakehold.dex
+
+          # 校验生成的 DEX 魔数 (64 65 78 0a = "dex\n")
+          file build/pkg/wakehold.dex
+          od -An -tx1 -N4 build/pkg/wakehold.dex | grep -q '64 65 78 0a'
+
+      - name: Package KSU Module Zip
+        id: pkg
+        run: |
+          set -euo pipefail
+          cp -a module/. build/pkg/
+
+          # 推送 tag 时自动同步 version 到打包产物中的 module.prop
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            sed -i "s/^version=.*/version=${GITHUB_REF_NAME}/" build/pkg/module.prop
+          fi
+
+          # 规范化文本换行符为 LF 并设置基础权限
+          find build/pkg -type f \( -name '*.sh' -o -name '*.prop' -o -name '*.conf' -o -name '*.list' \) \
+            -exec sed -i 's/\r$//' {} +
+          chmod 0755 build/pkg/service.sh build/pkg/keepawake.sh build/pkg/uninstall.sh
+          chmod 0444 build/pkg/wakehold.dex
+
+          MOD_ID="$(grep -m1 '^id=' build/pkg/module.prop | cut -d= -f2)"
+          MOD_VER="$(grep -m1 '^version=' build/pkg/module.prop | cut -d= -f2)"
+          ZIP_NAME="${MOD_ID}-${MOD_VER}.zip"
+          ZIP_PATH="${GITHUB_WORKSPACE}/build/${ZIP_NAME}"
+
+          # 必须在模块根目录内打包，确保 module.prop 位于 zip 顶层
+          (cd build/pkg && zip -r9 "${ZIP_PATH}" .)
+
+          echo "zip_name=${ZIP_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "zip_path=${ZIP_PATH}" >> "${GITHUB_OUTPUT}"
+          echo "mod_ver=${MOD_VER}" >> "${GITHUB_OUTPUT}"
+
+          # 输出包内清单供构建日志核查
+          unzip -l "${ZIP_PATH}"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.zip_name }}
+          path: ${{ steps.pkg.outputs.zip_path }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ZIP_PATH="${{ steps.pkg.outputs.zip_path }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ZIP_PATH}" --clobber
+          else
+            gh release create "${TAG}" "${ZIP_PATH}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi
