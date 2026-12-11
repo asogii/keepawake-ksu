@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup JDK
         uses: actions/setup-java@v4
@@ -45,30 +47,43 @@ jobs:
           set -euo pipefail
           cp -a module/. build/pkg/
 
-          # 推送 tag 时自动同步 version 到打包产物中的 module.prop
+          # 规范化文本换行符为 LF
+          find build/pkg -type f \( -name '*.sh' -o -name '*.prop' -o -name '*.conf' -o -name '*.list' \) \
+            -exec sed -i 's/\r$//' {} +
+
+          # 推送 tag 时同步 version 到打包产物中的 module.prop
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             sed -i "s/^version=.*/version=${GITHUB_REF_NAME}/" build/pkg/module.prop
           fi
 
-          # 规范化文本换行符为 LF 并设置基础权限
-          find build/pkg -type f \( -name '*.sh' -o -name '*.prop' -o -name '*.conf' -o -name '*.list' \) \
-            -exec sed -i 's/\r$//' {} +
+          # 自动写入 updateJson，无需在源码中硬编码仓库名
+          UPDATE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/update.json"
+          if grep -q '^updateJson=' build/pkg/module.prop; then
+            sed -i "s|^updateJson=.*|updateJson=${UPDATE_URL}|" build/pkg/module.prop
+          else
+            sed -i -e '$a\' build/pkg/module.prop
+            printf 'updateJson=%s\n' "${UPDATE_URL}" >> build/pkg/module.prop
+          fi
+
           chmod 0755 build/pkg/service.sh build/pkg/keepawake.sh build/pkg/uninstall.sh
           chmod 0444 build/pkg/wakehold.dex
 
           MOD_ID="$(grep -m1 '^id=' build/pkg/module.prop | cut -d= -f2)"
           MOD_VER="$(grep -m1 '^version=' build/pkg/module.prop | cut -d= -f2)"
+          MOD_CODE="$(grep -m1 '^versionCode=' build/pkg/module.prop | cut -d= -f2)"
+          [[ "${MOD_CODE}" =~ ^[0-9]+$ ]] || { echo "Invalid versionCode: ${MOD_CODE}" >&2; exit 1; }
+
           ZIP_NAME="${MOD_ID}-${MOD_VER}.zip"
           ZIP_PATH="${GITHUB_WORKSPACE}/build/${ZIP_NAME}"
 
-          # 必须在模块根目录内打包，确保 module.prop 位于 zip 顶层
           (cd build/pkg && zip -r9 "${ZIP_PATH}" .)
 
           echo "zip_name=${ZIP_NAME}" >> "${GITHUB_OUTPUT}"
           echo "zip_path=${ZIP_PATH}" >> "${GITHUB_OUTPUT}"
           echo "mod_ver=${MOD_VER}" >> "${GITHUB_OUTPUT}"
+          echo "mod_code=${MOD_CODE}" >> "${GITHUB_OUTPUT}"
 
-          # 输出包内清单供构建日志核查
+          cat build/pkg/module.prop
           unzip -l "${ZIP_PATH}"
 
       - name: Upload Artifact
@@ -78,18 +93,46 @@ jobs:
           path: ${{ steps.pkg.outputs.zip_path }}
           retention-days: 30
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release & update.json
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
+          ZIP_NAME="${{ steps.pkg.outputs.zip_name }}"
           ZIP_PATH="${{ steps.pkg.outputs.zip_path }}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${ZIP_PATH}" --clobber
+          MOD_CODE="${{ steps.pkg.outputs.mod_code }}"
+
+          # 生成 changelog.md（若仓库根目录存在 CHANGELOG.md 则直接沿用，否则自动提取自上次 tag 起的提交记录）
+          PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          if [[ -f CHANGELOG.md ]]; then
+            cp CHANGELOG.md build/changelog.md
+          elif [[ -n "${PREV_TAG}" ]]; then
+            printf '## %s\n\n' "${TAG}" > build/changelog.md
+            git log --pretty=format:'- %s (%h)' "${PREV_TAG}..${TAG}" >> build/changelog.md
+            printf '\n' >> build/changelog.md
           else
-            gh release create "${TAG}" "${ZIP_PATH}" \
+            printf '## %s\n\n' "${TAG}" > build/changelog.md
+            git log --pretty=format:'- %s (%h)' -n 20 "${TAG}" >> build/changelog.md
+            printf '\n' >> build/changelog.md
+          fi
+
+          # 按 KernelSU updateJson 规范生成 update.json（versionCode 为整数）
+          jq -n \
+            --arg version "${TAG}" \
+            --argjson versionCode "${MOD_CODE}" \
+            --arg zipUrl "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ZIP_NAME}" \
+            --arg changelog "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/changelog.md" \
+            '{version: $version, versionCode: $versionCode, zipUrl: $zipUrl, changelog: $changelog}' \
+            > build/update.json
+
+          cat build/update.json
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ZIP_PATH}" build/update.json build/changelog.md --clobber
+          else
+            gh release create "${TAG}" "${ZIP_PATH}" build/update.json build/changelog.md \
               --title "${TAG}" \
-              --generate-notes
+              --notes-file build/changelog.md
           fi
